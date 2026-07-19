@@ -184,3 +184,19 @@ Stacking OOF Accuracy: **0.8485**
         ├── specs/
         └── plans/
 ```
+
+## V10: Feature Engineering Overhaul
+
+- Age imputation: RF(Pclass, Sex, Parch, SibSp) → global median
+- Deck: Cabin first letter, A→1..G→7, T→0, U→-1, one-hot encoded
+- Ticket_num: extract digits from Ticket string
+- TicketGroup: count of same Ticket value (shared tickets)
+- FamilyLabel: FamilySize bins → 1→1, 2-4→2, 5-7→1, 8+→0
+- SelectKBest(k=20) per fold using mutual_info_classif
+- 10-fold CV (was 5)
+- Metrics: log_loss, accuracy, f1_score
+
+### 10-Fold CV
+- LogLoss: 0.5163 ± 0.1068
+- Accuracy: **0.8507** ± 0.0227
+- F1: 0.8047 ± 0.0359
