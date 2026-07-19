@@ -1,142 +1,136 @@
 import numpy as np
 import pandas as pd
-from catboost import CatBoostClassifier
-from sklearn.model_selection import StratifiedKFold
-from sklearn.metrics import accuracy_score, f1_score, log_loss
+import tensorflow as tf
+import tensorflow_decision_forests as tfdf
 
-SEED = 42
-N_FOLDS = 5
+SEED = 1234
 
-train = pd.read_csv('input/train.csv')
-test = pd.read_csv('input/test.csv')
+# 加载标准 Titanic 数据
+train_df = pd.read_csv("input/train.csv")
+serving_df = pd.read_csv("input/test.csv")
 
-id_col = 'PassengerId'
-target_col = 'Survived'
+def preprocess(df):
+    """特征预处理：清洗 Name，拆分 Ticket"""
+    df = df.copy()
 
-y = train[target_col]
-X = train.drop(columns=[target_col])
-X_test = test.copy()
-n_train = len(X)
+    # 把名字里的标点符号去掉，保留单词
+    # "Braund, Mr. Owen Harris" → "Braund Mr Owen Harris"
+    def normalize_name(x):
+        return " ".join([v.strip(",()[].\"'") for v in x.split(" ")])
 
-combined = pd.concat([X, X_test], ignore_index=True)
+    # Ticket 的最后一个空格后面的部分 → 票号数字
+    # "PC 17599" → "17599"
+    def ticket_number(x):
+        return x.split(" ")[-1]
 
-# --- Title ---
-rare_titles = ['Dr', 'Rev', 'Col', 'Major', 'Capt', 'Sir', 'Lady', 'Countess',
-               'Don', 'Jonkheer', 'Mme', 'Mlle', 'Ms']
-title_order = {'Mrs': 5, 'Miss': 4, 'Master': 3, 'Rare': 2, 'Mr': 1}
+    # Ticket 去掉最后一段 → 前缀
+    # "PC 17599" → "PC"
+    # "113503"  → "NONE" (纯数字无前缀)
+    def ticket_item(x):
+        items = x.split(" ")
+        if len(items) == 1:
+            return "NONE"
+        return "_".join(items[0:-1])
 
-def extract_title(df):
-    titles = df['Name'].str.extract(r',\s*([^\.]+)\.', expand=False)
-    return titles.map(lambda t: 'Rare' if t in rare_titles else t).map(title_order)
+    df["Name"] = df["Name"].apply(normalize_name)
+    df["Ticket_number"] = df["Ticket"].apply(ticket_number)
+    df["Ticket_item"] = df["Ticket"].apply(ticket_item)
+    return df
 
-combined['Title'] = extract_title(combined)
+preprocessed_train_df = preprocess(train_df)
+preprocessed_serving_df = preprocess(serving_df)
 
-# --- FamilySize ---
-combined['FamilySize'] = combined['SibSp'] + combined['Parch'] + 1
+# 定义模型要用哪些特征
+input_features = list(preprocessed_train_df.columns)
+input_features.remove("Ticket")       # 原始 Ticket 已被拆成两个新特征，丢掉
+input_features.remove("PassengerId")  # ID 不参与训练
+input_features.remove("Survived")     # 标签，不是特征
+# 最终特征: Name, Pclass, Sex, Age, SibSp, Parch, Fare, Cabin, Embarked, Ticket_number, Ticket_item
 
-X = combined.iloc[:n_train].copy()
-X_test = combined.iloc[n_train:].copy()
+def tokenize_names(features, labels=None):
+    """把 Name 字符串拆成单词列表，TF-DF 原生支持 CATEGORICAL_SET 类型
+       "Braund Mr Owen Harris" → ["Braund", "Mr", "Owen", "Harris"]
+       树可以问：Name 包含 "Mr" 吗？→ 自动学到 Title 的效果
+    """
+    features["Name"] = tf.strings.split(features["Name"])
+    return features, labels
 
-# --- Surname data leak only ---
-X['Surname'] = X['Name'].str.split(',').str[0].str.strip()
-X_test['Surname'] = X_test['Name'].str.split(',').str[0].str.strip()
+# 将 pandas DataFrame 转为 TF Dataset
+train_ds = tfdf.keras.pd_dataframe_to_tf_dataset(
+    preprocessed_train_df, label="Survived").map(tokenize_names)
+serving_ds = tfdf.keras.pd_dataframe_to_tf_dataset(
+    preprocessed_serving_df).map(tokenize_names)
 
-all_family = pd.concat([X['Surname'], X_test['Surname']], ignore_index=True)
-family_counts = all_family.value_counts()
-X['FamilyGroup'] = X['Surname'].map(family_counts)
-X_test['FamilyGroup'] = X_test['Surname'].map(family_counts)
+# ──────────────────────────────────────────────
+# 单模型：用调过的超参，看 baseline
+# ──────────────────────────────────────────────
+model = tfdf.keras.GradientBoostedTreesModel(
+    verbose=0,
+    features=[tfdf.keras.FeatureUsage(name=n) for n in input_features],
+    exclude_non_specified_features=True,  # 只使用上面定义的特征
 
-X_with_y = X.copy()
-X_with_y['Survived'] = y.values
-
-female_child = X_with_y[(X_with_y['FamilyGroup'] >= 2) &
-                        ((X_with_y['Age'] <= 16) | (X_with_y['Sex'] == 'female'))]
-dead_list = set(
-    female_child.groupby('Surname')['Survived'].mean()
-    .pipe(lambda s: s[s == 0]).index
+    # 每个叶子节点最少 1 个样本（允许树生长得更深）
+    min_examples=1,
+    # 类别特征分裂时随机选候选（不是枚举所有，加速）
+    categorical_algorithm="RANDOM",
+    # 学习率，缩小每棵树对最终预测的贡献，防止单棵树过拟合
+    shrinkage=0.05,
+    # 斜切分裂：不是按单一特征切，而是多特征线性组合
+    # 例如 0.7*Age + 0.3*Fare < 25 → 左，else → 右
+    split_axis="SPARSE_OBLIQUE",
+    sparse_oblique_normalization="MIN_MAX",
+    sparse_oblique_num_projections_exponent=2.0,
+    # 最多 2000 棵树（early_stopping 会提前停）
+    num_trees=2000,
+    random_seed=SEED,
 )
+model.fit(train_ds)
 
-male_adult = X_with_y[(X_with_y['FamilyGroup'] >= 2) &
-                      (X_with_y['Age'] > 16) & (X_with_y['Sex'] == 'male')]
-survived_list = set(
-    male_adult.groupby('Surname')['Survived'].mean()
-    .pipe(lambda s: s[s == 1]).index
-)
+inspector = model.make_inspector()
+evaluation = inspector.evaluation()
+print(f"Single model - Accuracy: {evaluation.accuracy:.4f}  Loss: {evaluation.loss:.4f}")
 
-dead_mask = X_test['Surname'].isin(dead_list)
-X_test.loc[dead_mask, ['Sex', 'Age', 'Title']] = ['male', 28.0, title_order['Mr']]
+# ──────────────────────────────────────────────
+# 100 模型集成：每个模型用不同随机种子 + honest=True
+# ──────────────────────────────────────────────
+# honest=True 的原理：
+# 每棵树在训练时，把数据分成两份：
+#   70% → 用来找分裂、生长树结构
+#   30% → 不参与生长，只用来算叶子节点的预测值
+# 这样同一个数据不会既决定树结构又决定叶子值 → 减少过拟合
+#
+# 100 个不同种子的模型，概率取平均，进一步降低方差
+# ──────────────────────────────────────────────
+print("\nTraining 100-model ensemble with honest=True...")
+predictions = None
 
-survived_mask = X_test['Surname'].isin(survived_list)
-X_test.loc[survived_mask, ['Sex', 'Age', 'Title']] = ['female', 5.0, title_order['Miss']]
-
-# --- Missing values ---
-for c in ['Age', 'Fare']:
-    val = X[c].median()
-    X[c] = X[c].fillna(val)
-    X_test[c] = X_test[c].fillna(val)
-
-for c in ['Embarked']:
-    val = X[c].mode()[0]
-    X[c] = X[c].fillna(val)
-
-# --- Drop unused ---
-drop_cols = ['PassengerId', 'Name', 'Ticket', 'Cabin', 'Surname', 'FamilyGroup']
-X.drop(columns=drop_cols, inplace=True)
-X_test.drop(columns=drop_cols, inplace=True)
-
-# --- One-hot encode ---
-for c in ['Sex', 'Embarked', 'Title']:
-    combined_cat = pd.concat([X[c], X_test[c]], axis=0)
-    dummies = pd.get_dummies(combined_cat, prefix=c)
-    X = pd.concat([X, dummies.iloc[:len(X)].reindex(columns=dummies.columns)], axis=1).drop(columns=[c])
-    X_test = pd.concat([X_test, dummies.iloc[len(X):].reindex(columns=dummies.columns)], axis=1).drop(columns=[c])
-
-for col in X_test.columns:
-    if col not in X.columns:
-        X_test.drop(columns=[col], inplace=True)
-for col in X.columns:
-    if col not in X_test.columns:
-        X_test[col] = 0
-
-X = X[X.columns.sort_values()]
-X_test = X_test[X.columns.sort_values()]
-
-# --- CV ---
-skf = StratifiedKFold(n_splits=N_FOLDS, shuffle=True, random_state=SEED)
-val_losses, val_accs, val_f1s = [], [], []
-test_preds = np.zeros((len(X_test), N_FOLDS))
-
-for fold, (train_idx, val_idx) in enumerate(skf.split(X, y)):
-    X_train, X_val = X.iloc[train_idx], X.iloc[val_idx]
-    y_train, y_val = y.iloc[train_idx], y.iloc[val_idx]
-
-    model = CatBoostClassifier(
-        random_seed=SEED,
-        early_stopping_rounds=50,
-        eval_metric='Accuracy',
-        auto_class_weights='Balanced',
-        task_type='CPU',
-        verbose=False,
+for i in range(100):
+    m = tfdf.keras.GradientBoostedTreesModel(
+        verbose=0,
+        features=[tfdf.keras.FeatureUsage(name=n) for n in input_features],
+        exclude_non_specified_features=True,
+        random_seed=i,     # 每个模型不同的种子，产生不同的随机性
+        honest=True,       # 核心：防止过拟合
     )
-    model.fit(X_train, y_train, eval_set=(X_val, y_val), use_best_model=True)
+    m.fit(train_ds)
+    # 预测测试集，取正类概率（[:, 0] 是正类的概率）
+    sub_preds = m.predict(serving_ds, verbose=0)[:, 0]
+    if predictions is None:
+        predictions = sub_preds
+    else:
+        predictions += sub_preds  # 累加概率
+    if (i + 1) % 20 == 0:
+        print(f"  {i+1}/100 done")
 
-    preds = model.predict(X_val)
-    proba = model.predict_proba(X_val)
+# 取平均概率
+predictions /= 100
 
-    val_losses.append(log_loss(y_val, proba))
-    val_accs.append(accuracy_score(y_val, preds))
-    val_f1s.append(f1_score(y_val, preds))
-
-    print(f'Fold {fold+1}: loss={val_losses[-1]:.4f}  acc={val_accs[-1]:.4f}  f1={val_f1s[-1]:.4f}')
-
-    test_preds[:, fold] = model.predict_proba(X_test)[:, 1]
-
-print(f'\nCV LogLoss: {np.mean(val_losses):.4f} ± {np.std(val_losses):.4f}')
-print(f'CV Accuracy: {np.mean(val_accs):.4f} ± {np.std(val_accs):.4f}')
-print(f'CV F1: {np.mean(val_f1s):.4f} ± {np.std(val_f1s):.4f}')
-
-avg_preds = (test_preds.mean(axis=1) >= 0.5).astype(int)
-
-submission = pd.DataFrame({id_col: test[id_col], target_col: avg_preds})
-submission.to_csv('output/submission_surname_only.csv', index=False)
-print(f'\nSubmission saved: {len(submission)} rows')
+# 阈值 0.5 → 输出 0/1
+kaggle_predictions = pd.DataFrame({
+    "PassengerId": serving_df["PassengerId"],
+    "Survived": (predictions >= 0.5).astype(int)
+})
+kaggle_predictions.to_csv("output/submission_tfdf.csv", index=False)
+print(f"\nSubmission saved: output/submission_tfdf.csv")
+print(f"Ensemble: 100 models, honest=True")
+print(f"First 5 predictions:\n{kaggle_predictions.head()}")

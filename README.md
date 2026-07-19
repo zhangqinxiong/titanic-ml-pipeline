@@ -2,54 +2,55 @@
 
 [Kaggle Competition](https://www.kaggle.com/competitions/titanic) — Predict survival on the Titanic using passenger data.
 
-**Best Public Score: 0.79904**
+**Best Public Score: 0.80143**
 
 ## Features
 
-| Feature | Type | Encoding |
-|---------|------|----------|
-| Pclass | Ordinal | 1/2/3 |
-| Sex | Nominal | One-hot |
-| Embarked | Nominal | One-hot |
-| Age | Numeric | Median imputation |
-| SibSp | Numeric | — |
-| Parch | Numeric | — |
-| Fare | Numeric | Median imputation |
-| Title | Nominal | One-hot (Mr/Miss/Mrs/Master/Rare) |
-| FamilySize | Numeric | SibSp + Parch + 1 |
+All original features are used directly — no manual feature engineering beyond cleaning:
 
-**Dropped:** PassengerId, Name, Ticket, Cabin
+| Feature | Type | How TF-DF handles it |
+|---------|------|----------------------|
+| Pclass | Numerical | — |
+| Sex | Categorical | — |
+| Age | Numerical | Missing → global imputation |
+| SibSp | Numerical | — |
+| Parch | Numerical | — |
+| Fare | Numerical | — |
+| Cabin | Categorical | Missing → treated as its own category |
+| Embarked | Categorical | — |
+| Name | Categorical Set | Split into tokens, tree asks "contains 'Mr'?" |
+| Ticket_item | Categorical | Prefix ("PC", "CA", "NONE"... ) |
+| Ticket_number | Categorical | Numeric part, pruned by min_vocab_frequency |
+
+**No manual encoding, no imputation strategy, no feature selection.**
 
 ## Model
 
-- **Algorithm:** CatBoostClassifier (default parameters)
-- **Early Stopping:** 50 rounds, eval_metric='Accuracy'
-- **Class Weights:** Balanced
-- **Validation:** Stratified 5-fold cross-validation
-- **Prediction:** Average of 5 fold test probability predictions, threshold 0.5
+- **Algorithm:** TensorFlow Decision Forests `GradientBoostedTreesModel`
+- **honest=True:** Each tree uses separate data for structure learning vs leaf value computation — prevents overfitting
+- **Ensemble:** 100 models with different random seeds, probability averaged
+- **No data leakage:** Uses standard Titanic dataset, no external data sources
 
-## Surname Data Leak (Gray Area)
+## Key Techniques
 
-This solution uses a surname-based data leak technique. The Titanic dataset is randomly split **per passenger**, not per family, so the same family can appear in both train and test sets:
-
-1. Extract surname from `Name`, count family size (`FamilyGroup`)
-2. **Dead_List**: surnames where all women/children (Age≤16 or female) died in training
-3. **Survived_List**: surnames where all adult males survived in training
-4. For test passengers matching these lists, overwrite `Sex`, `Age`, `Title` to force the model toward the family's observed survival pattern
-
-This is a **competition-specific trick** that exploits the train/test split not being stratified by family. It would not work in a real-world scenario.
+| Technique | Why it helps |
+|-----------|-------------|
+| 100-model ensemble | Reduces variance, more stable than CV fold averaging |
+| honest=True | Structure and leaf values from different data → less overfit |
+| SPARSE_OBLIQUE split | Multi-feature linear splits (not axis-aligned) |
+| Name tokenization | TF-DF natively learns title + surname patterns from text |
 
 ## Project Structure
 
 ```
 .
 ├── input/
-│   ├── train.csv              # Training data (891 rows)
-│   ├── test.csv               # Test data (418 rows)
+│   ├── train.csv              # 891 rows
+│   ├── test.csv               # 418 rows
 │   └── gender_submission.csv
 ├── output/
 │   └── submission.csv         # Generated predictions
-├── train.py                   # Training pipeline
+├── train.py                   # TF-DF 100-ensemble training pipeline
 ├── .gitignore
 └── README.md
 ```
@@ -57,24 +58,8 @@ This is a **competition-specific trick** that exploits the train/test split not 
 ## Usage
 
 ```bash
-pip install pandas numpy scikit-learn catboost
+pip install tensorflow tensorflow-decision-forests pandas numpy
 python train.py
 ```
 
 Output: `output/submission.csv`
-
-## Experiment History
-
-| Version | Features | Public Score |
-|---------|----------|-------------|
-| V1 | Pclass, Sex, Embarked, Age, SibSp, Parch, Fare, Title | 0.77511 |
-| V2 | +FamilySize | 0.77751 |
-| V3 | +IsAlone | 0.77751 |
-| V4 | +Deck | 0.77511 |
-| V5 | +TicketType, +TicketGroupSize | 0.75598 |
-| V6 | +FarePerPerson | 0.77511 |
-| V7 | -Title, +HasCabin | 0.76794 |
-| V8 | -Title, -HasCabin | 0.76076 |
-| V9 | Stacking (9 models, Ridge meta) | 0.77033 |
-| V10 | RF Age, Deck, Ticket, FamilyLabel, SelectKBest, 10-fold | 0.77751 |
-| **V11** | **+Surname data leak** | **0.79904** |
