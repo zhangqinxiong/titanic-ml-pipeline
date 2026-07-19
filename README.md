@@ -20,10 +20,6 @@
 
 **Dropped:** PassengerId, Name, Ticket, Cabin
 
-### Missing Value Rules
-- Numeric: fill with median
-- Categorical: fill with mode
-
 ## Model
 
 - **Algorithm:** CatBoostClassifier (default parameters)
@@ -53,10 +49,7 @@ This is a **competition-specific trick** that exploits the train/test split not 
 │   └── gender_submission.csv
 ├── output/
 │   └── submission.csv         # Generated predictions
-├── docs/
-│   └── optimization-log.md    # Full experiment log
-├── train.py                   # Full pipeline (all features + Surname)
-├── train_surname_only.py      # Minimal pipeline (Surname leak only)
+├── train.py                   # Training pipeline
 ├── .gitignore
 └── README.md
 ```
@@ -65,9 +58,7 @@ This is a **competition-specific trick** that exploits the train/test split not 
 
 ```bash
 pip install pandas numpy scikit-learn catboost
-python train.py                # Full feature set
-# or
-python train_surname_only.py   # Minimal version
+python train.py
 ```
 
 Output: `output/submission.csv`
@@ -87,5 +78,3 @@ Output: `output/submission.csv`
 | V9 | Stacking (9 models, Ridge meta) | 0.77033 |
 | V10 | RF Age, Deck, Ticket, FamilyLabel, SelectKBest, 10-fold | 0.77751 |
 | **V11** | **+Surname data leak** | **0.79904** |
-
-Full details in [docs/optimization-log.md](docs/optimization-log.md).
